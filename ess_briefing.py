@@ -9,11 +9,14 @@ import feedparser
 import anthropic
 import smtplib
 import json
+import re
+import sys
 import time
 import urllib.parse
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from pathlib import Path
 
 
@@ -33,7 +36,7 @@ def load_config():
 
 SEARCH_QUERIES = {
     "경쟁사 동향": [
-        "CATL ESS battery new product 2025",
+        "CATL ESS battery new product",
         "BYD energy storage system launch",
         "LG에너지솔루션 ESS 신제품",
         "Panasonic energy storage battery",
@@ -57,11 +60,11 @@ SEARCH_QUERIES = {
     ],
     "정책 규제": [
         "ESS 에너지저장장치 정책 규제",
-        "energy storage regulation policy 2025",
+        "energy storage regulation policy",
         "재생에너지 ESS 연계 정책",
     ],
     "미국 시장 동향": [
-        "USA energy storage system market 2025",
+        "USA energy storage system market",
         "US grid battery storage deployment",
         "America ESS utility scale project",
         "IRA inflation reduction act battery storage",
@@ -72,7 +75,7 @@ SEARCH_QUERIES = {
         "NFPA 855 energy storage standard update",
         "UL 1973 battery system standard",
         "ESS fire safety certification standard",
-        "energy storage system safety standard 2025",
+        "energy storage system safety standard",
         "LSFT large scale fire test battery ESS",
         "large scale fire testing energy storage",
     ],
@@ -114,139 +117,124 @@ FIXED_FEEDS = {
 
 GOOGLE_NEWS_LOCALES = {
     "ko": "hl=ko&gl=KR&ceid=KR:ko",
+    "en": "hl=en-US&gl=US&ceid=US:en",
     "zh": "hl=zh-CN&gl=CN&ceid=CN:zh",
 }
 
 
-def fetch_google_news(query: str, days: int = 7, locale: str = "ko") -> list[dict]:
-    """Google News RSS에서 최근 N일 뉴스 수집 (locale: ko=한국어, zh=중국어)"""
-    encoded_query = urllib.parse.quote(query)
-    locale_params = GOOGLE_NEWS_LOCALES.get(locale, GOOGLE_NEWS_LOCALES["ko"])
-    url = f"https://news.google.com/rss/search?q={encoded_query}&{locale_params}"
+MAX_RETRIES = 2            # 실패한 피드 하나를 다시 시도하는 횟수
+RETRY_WAIT_SECONDS = 10
+MIN_PER_CATEGORY = 15      # 카테고리별로 모델에 전달하는 최소 한도
+MIN_PER_SOURCE = 3         # 검색어나 피드가 많은 카테고리는 하나당 이만큼 한도를 늘린다
 
-    try:
+
+class FeedError(Exception):
+    """피드를 정상적으로 받지 못함 (기사가 0건인 것과 구분)"""
+
+
+def parse_feed(url: str, retries: int = MAX_RETRIES):
+    """RSS를 읽는다. feedparser는 접속 오류나 차단에도 예외를 내지 않으므로 직접 확인한다."""
+    for attempt in range(retries + 1):
         feed = feedparser.parse(url)
-        cutoff = datetime.now() - timedelta(days=days)
-        articles = []
-
-        for entry in feed.entries[:10]:
-            try:
-                pub_date = datetime(*entry.published_parsed[:6])
-                if pub_date >= cutoff:
-                    articles.append({
-                        "title": entry.title,
-                        "link": entry.link,
-                        "summary": getattr(entry, "summary", "")[:400],
-                        "published": pub_date.strftime("%Y-%m-%d"),
-                        "source": entry.get("source", {}).get("title", ""),
-                    })
-            except Exception:
-                continue
-
-        return articles
-
-    except Exception as e:
-        print(f"  ⚠️  수집 오류 [{query[:30]}]: {e}")
-        return []
+        status = feed.get("status", 0)
+        if status < 400 and feed.get("version"):
+            return feed
+        if attempt < retries:
+            time.sleep(RETRY_WAIT_SECONDS * (attempt + 1))
+    raise FeedError(f"HTTP {status}" if status else str(feed.get("bozo_exception", "응답 없음")))
 
 
-def fetch_fixed_feed(source_name: str, url: str, days: int = 7) -> list[dict]:
+def recent_articles(feed, days: int, limit: int, source_name: str = "") -> list[dict]:
+    """피드에서 최근 N일 기사를 앞에서부터 limit건까지 고른다."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    articles = []
+    for entry in feed.entries:
+        parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+        if not parsed or not entry.get("title") or not entry.get("link"):
+            continue
+        pub_date = datetime(*parsed[:6], tzinfo=timezone.utc)
+        if pub_date < cutoff:
+            continue
+        articles.append({
+            "title": entry.title,
+            "link": entry.link,
+            "summary": entry.get("summary", "")[:400],
+            "published": pub_date.strftime("%Y-%m-%d"),
+            "source": source_name or entry.get("source", {}).get("title", ""),
+        })
+        if len(articles) == limit:
+            break
+    return articles
+
+
+def query_locale(query: str) -> str:
+    """한글이 있으면 한국어판, 없으면 영어판에서 검색한다."""
+    return "ko" if re.search("[가-힣]", query) else "en"
+
+
+def fetch_google_news(query: str, days: int = 7, locale: str = "ko", retries: int = MAX_RETRIES) -> list[dict]:
+    """Google News RSS에서 최근 N일 뉴스 수집 (locale: ko=한국어, en=영어, zh=중국어)"""
+    # when:Nd가 없으면 오래된 기사가 앞자리를 차지해 최근 기사를 놓친다
+    encoded_query = urllib.parse.quote(f"{query} when:{days}d")
+    url = f"https://news.google.com/rss/search?q={encoded_query}&{GOOGLE_NEWS_LOCALES[locale]}"
+    return recent_articles(parse_feed(url, retries), days, limit=10)
+
+
+def fetch_fixed_feed(source_name: str, url: str, days: int = 7, retries: int = MAX_RETRIES) -> list[dict]:
     """검색 쿼리 없이 전문 매체 RSS 피드를 그대로 수집 (최근 N일)"""
-    try:
-        feed = feedparser.parse(url)
-        cutoff = datetime.now() - timedelta(days=days)
-        articles = []
+    return recent_articles(parse_feed(url, retries), days, limit=15, source_name=source_name)
 
-        for entry in feed.entries[:15]:
-            try:
-                if getattr(entry, "published_parsed", None):
-                    pub_date = datetime(*entry.published_parsed[:6])
-                elif getattr(entry, "updated_parsed", None):
-                    pub_date = datetime(*entry.updated_parsed[:6])
-                else:
-                    continue
-                if pub_date >= cutoff:
-                    articles.append({
-                        "title": entry.title,
-                        "link": entry.link,
-                        "summary": getattr(entry, "summary", "")[:400],
-                        "published": pub_date.strftime("%Y-%m-%d"),
-                        "source": source_name,
-                    })
-            except Exception:
+
+def merge_articles(article_lists: list[list[dict]], seen_titles: set) -> list[dict]:
+    """검색어별 결과를 한 건씩 번갈아 담아, 앞 검색어가 한도를 다 쓰지 않게 한다."""
+    limit = max(MIN_PER_CATEGORY, MIN_PER_SOURCE * len(article_lists))
+    merged = []
+    for row in zip_longest(*article_lists):
+        for article in row:
+            if article is None or len(merged) == limit:
                 continue
+            title_key = article["title"][:60].lower()
+            if title_key not in seen_titles:
+                seen_titles.add(title_key)
+                merged.append(article)
+    return merged
 
-        return articles
 
-    except Exception as e:
-        print(f"  ⚠️  수집 오류 [{source_name}]: {e}")
-        return []
-
-
-def collect_all_news() -> dict[str, list[dict]]:
-    """카테고리별 뉴스 수집, 중복 제거"""
-    result = {}
-    seen_titles = set()
-
+def collect_all_news() -> tuple[dict[str, list[dict]], list[str], int]:
+    """카테고리별 뉴스 수집, 중복 제거. (기사, 실패한 출처, 전체 출처 수)를 돌려준다."""
+    jobs = {}
     for category, queries in SEARCH_QUERIES.items():
-        category_articles = []
-        for query in queries:
-            articles = fetch_google_news(query)
-            for article in articles:
-                title_key = article["title"][:60].lower()
-                if title_key not in seen_titles:
-                    seen_titles.add(title_key)
-                    category_articles.append(article)
-            time.sleep(0.8)
-
-        result[category] = category_articles
-        print(f"  ✅ {category}: {len(category_articles)}건")
-
+        jobs[category] = [(q, fetch_google_news, {"query": q, "locale": query_locale(q)}) for q in queries]
     for category, queries in DOMESTIC_MEDIA_QUERIES.items():
-        category_articles = []
-        for query in queries:
-            articles = fetch_google_news(query, locale="ko")
-            for article in articles:
-                title_key = article["title"][:60].lower()
-                if title_key not in seen_titles:
-                    seen_titles.add(title_key)
-                    category_articles.append(article)
-            time.sleep(0.8)
-
-        result[category] = category_articles
-        print(f"  ✅ {category}: {len(category_articles)}건")
-
+        jobs[category] = [(q, fetch_google_news, {"query": q, "locale": "ko"}) for q in queries]
     for category, queries in CHINA_SEARCH_QUERIES.items():
-        category_articles = []
-        for query in queries:
-            articles = fetch_google_news(query, locale="zh")
-            for article in articles:
-                title_key = article["title"][:60].lower()
-                if title_key not in seen_titles:
-                    seen_titles.add(title_key)
-                    category_articles.append(article)
+        jobs[category] = [(q, fetch_google_news, {"query": q, "locale": "zh"}) for q in queries]
+    for category, feeds in FIXED_FEEDS.items():
+        jobs[category] = [(name, fetch_fixed_feed, {"source_name": name, "url": url}) for name, url in feeds]
+
+    result = {}
+    failed = []
+    seen_titles = set()
+    for category, sources in jobs.items():
+        article_lists = []
+        for name, fetch, kwargs in sources:
+            # 여러 곳이 이미 실패했으면 차단된 것으로 보고 재시도로 시간을 쓰지 않는다
+            retries = MAX_RETRIES if len(failed) < 3 else 0
+            try:
+                article_lists.append(fetch(**kwargs, retries=retries))
+            except Exception as e:
+                failed.append(name)
+                print(f"  ⚠️  수집 실패 [{name[:30]}]: {e}")
             time.sleep(0.8)
 
-        result[category] = category_articles
-        print(f"  ✅ {category}: {len(category_articles)}건")
+        result[category] = merge_articles(article_lists, seen_titles)
+        counts = ", ".join(str(len(a)) for a in article_lists)
+        print(f"  ✅ {category}: {len(result[category])}건 (검색어별 {counts})")
 
-    for category, feeds in FIXED_FEEDS.items():
-        category_articles = []
-        for source_name, url in feeds:
-            articles = fetch_fixed_feed(source_name, url)
-            for article in articles:
-                title_key = article["title"][:60].lower()
-                if title_key not in seen_titles:
-                    seen_titles.add(title_key)
-                    category_articles.append(article)
-            time.sleep(0.5)
-
-        result[category] = category_articles
-        print(f"  ✅ {category}: {len(category_articles)}건")
-
+    source_count = sum(len(sources) for sources in jobs.values())
     total = sum(len(v) for v in result.values())
-    print(f"  📊 총 수집: {total}건")
-    return result
+    print(f"  📊 총 수집: {total}건, 실패한 출처: {len(failed)}/{source_count}")
+    return result, failed, source_count
 
 
 # ─────────────────────────────────────────────────────────────
@@ -259,7 +247,7 @@ def build_article_text(news_by_category: dict) -> str:
         if not articles:
             continue
         lines.append(f"\n## [{category}]")
-        for i, a in enumerate(articles[:15], 1):
+        for i, a in enumerate(articles, 1):
             lines.append(
                 f"{i}. [{a['published']}] {a['source']}\n"
                 f"   제목: {a['title']}\n"
@@ -293,63 +281,54 @@ def generate_briefing(news_by_category: dict, config: dict) -> str:
 위 RSS 수집 결과만으로 부족하면 web_search 툴로 보완하세요. 특히:
 - "SNE리서치 ESS 시장", "SNE Research energy storage market" 등의 키워드로 SNE리서치 관련 최신 보고서·통계·뉴스를 검색해서 반영
 - 중국 경쟁사 동향이 부족하면 "CATL储能", "比亚迪储能" 등 중국어 키워드로 추가 검색해서 보완
-- UL/NFPA 인증 규격 섹션에 수집된 기사가 없다면 관련 키워드로 직접 검색해서 채우세요
+- UL/NFPA 인증 규격 기사가 없다면 관련 키워드로 한 번 검색하고, 그래도 새 소식이 없으면 섹션을 생략
 - web_search로 찾은 내용은 반드시 실제 매체명/기관명을 출처로 명시하세요 (예: "SNE리서치에 따르면...", "Reuters 보도에 따르면...")
 - 검색은 꼭 필요한 경우에만 사용하고, 무분별하게 여러 번 반복하지 마세요
 
 === 작성 요령 ===
-- 핵심만 간결하게 (각 항목 2~4줄)
-- 삼성SDI 관점에서 의미있는 내용 강조
-- 수집된 기사와 검색 결과 모두 없는 섹션은 "이번 주 주요 동향 없음" 으로 기재
-- 각 항목마다 어느 매체/기관에서 나온 정보인지 출처를 명확히 표기 (전기신문, Energy-Storage.News, PV Magazine, SNE리서치, Google News 등)
-- 반드시 HTML 형식으로 작성 (아래 구조 사용)
+바쁜 엔지니어가 3분 안에 읽는 브리핑입니다. 수집된 기사를 모두 다루지 말고 핵심만 고르세요.
 
-다음 HTML 구조로 작성해 주세요. CSS 스타일은 포함하지 말고 태그만 사용:
+1. 묶기: 같은 사건을 다룬 기사는 매체, 언어, 카테고리가 달라도 하나의 항목으로 합칩니다. 한 사건은 본문 전체에서 한 번만 씁니다. 매체마다 수치가 다르면 두 값과 출처를 함께 적습니다.
+2. 고르기: 아래에 해당하는 소식만 중요한 순서로 본문에 최대 12개 씁니다. 중요한 소식이 적으면 더 적게 씁니다.
+   - 경쟁사의 신제품, 대형 수주, 증설, 해외 진출
+   - 화재·안전 사고, UL/NFPA 등 규격 변경
+   - 수주나 설계에 영향을 주는 정책, 관세, 시장 변화
+3. 빼기: 주가와 투자 의견, 단순 홍보, 행사 안내, 새 사실이 없는 전망이나 해설, ESS와 관련이 약한 기사
+   - 처음 발표된 지 2주가 넘은 소식을 다시 다룬 기사도 제외합니다. 새로 확정되거나 바뀐 내용이 있을 때만 그 부분을 씁니다.
+   - 대형 수주와 인증 소식은 web_search로 처음 발표된 날짜를 확인합니다.
+4. 줄이기: 항목마다 1~2문장으로, 무엇이 달라졌는지와 핵심 수치(MW, MWh, 금액, 일정)만 씁니다. 배경 설명은 생략합니다.
+5. 전체 분량은 공백을 포함해 3,000자 이내로 합니다 (링크 주소 제외).
+6. 각 항목 끝에 대표 출처를 링크로 1개, 꼭 필요할 때만 2개 답니다. 위 자료에 있거나 web_search로 확인한 링크만 사용합니다.
+7. 쓸 소식이 없는 섹션은 제목까지 통째로 생략합니다.
+
+반드시 아래 HTML 구조로 작성해 주세요. CSS 스타일은 포함하지 말고 태그만 사용:
 
 <h2>📋 이번 주 핵심 요약</h2>
 <ul>
-  <li>...</li>
+  <li>가장 중요한 3가지만, 각각 한 문장</li>
 </ul>
 
-<h2>🏭 경쟁사 동향</h2>
-<h3>CATL</h3><p>...</p>
-<h3>BYD</h3><p>...</p>
-<h3>LG에너지솔루션</h3><p>...</p>
-<h3>Tesla Energy</h3><p>...</p>
-<h3>Sungrow / Hithium / 기타</h3><p>...</p>
+<h2>🏭 경쟁사 동향</h2>  (중국 업체 포함, 최대 5개)
+<ul>
+  <li><b>업체명</b>: 내용 (<a href="링크">출처, 날짜</a>)</li>
+</ul>
 
-<h2>📈 업계 시장 동향</h2>
-<p>...</p>
+<h2>📈 시장 / 정책</h2>  (한국, 미국, 중국 등, 최대 4개)
+<ul>
+  <li><b>주제</b>: 내용 (<a href="링크">출처, 날짜</a>)</li>
+</ul>
 
-<h2>🔬 기술 트렌드</h2>
-<p>...</p>
+<h2>🔬 기술 / 안전 / 인증 규격</h2>  (UL 9540, UL 1973, NFPA 855, LSFT 포함, 최대 3개)
+<ul>
+  <li><b>주제</b>: 내용 (<a href="링크">출처, 날짜</a>)</li>
+</ul>
 
-<h2>📜 정책 / 규제</h2>
-<p>...</p>
-
-<h2>🇺🇸 미국 시장 동향</h2>
-<p>미국 ESS 시장 주요 프로젝트, 설치 현황, IRA 정책 영향 등</p>
-<p>...</p>
-
-<h2>🇨🇳 중국 경쟁사 동향</h2>
-<h3>CATL(宁德时代)</h3><p>...</p>
-<h3>BYD(比亚迪)</h3><p>...</p>
-<h3>Sungrow(阳光电源) / Hithium(海辰储能) / EVE(亿纬锂能) / 기타</h3><p>...</p>
-<p>중국 내수 시장 동향 및 해외 진출(수출) 프로젝트</p>
-
-<h2>📋 UL / NFPA / LSFT 인증 규격 동향</h2>
-<p>UL 9540, UL 1973, NFPA 855, LSFT(Large Scale Fire Testing) 등 최신 규격 개정 및 인증 이슈</p>
-<p>...</p>
-
-<h2>💡 삼성SDI 시사점</h2>
+<h2>💡 삼성SDI 시사점</h2>  (최대 3개, 각 한 문장. 본문에 쓴 사실에만 근거)
 <ul>
   <li>...</li>
 </ul>
 
-<h2>🔗 주요 기사 링크</h2>
-<ul>
-  <li><a href="링크">제목 (출처, 날짜)</a></li>
-</ul>
+괄호 안의 개수 제한과 설명은 지침이므로 출력하지 마세요.
 
 중요: 최종 응답에는 "검색하겠습니다", "리포트를 작성하겠습니다" 같은 진행 상황 설명이나 안내 문구를 절대 포함하지 마세요. 마크다운 코드펜스(```)도 사용하지 마세요. <!DOCTYPE html>, <html>, <head>, <body> 같은 페이지 전체 래퍼 태그도 포함하지 마세요 — 이 콘텐츠는 이미 완성된 이메일 안에 삽입됩니다. 오직 위 구조의 <h2>로 시작하는 본문 HTML 태그만 출력하세요.
 """
@@ -404,6 +383,11 @@ def generate_briefing(news_by_category: dict, config: dict) -> str:
         else:
             briefing_html = lowered
             break
+
+    text_length = len(re.sub(r"<[^>]+>", "", briefing_html))
+    print(f"  📝 브리핑 분량: {text_length}자")
+    if text_length > 4000:
+        print(f"::warning::브리핑이 목표(3,000자)보다 깁니다: {text_length}자")
 
     return briefing_html
 
@@ -497,11 +481,17 @@ def main():
     config = load_config()
 
     print("\n[1/3] 뉴스 수집 중...")
-    news = collect_all_news()
+    news, failed, source_count = collect_all_news()
 
-    total = sum(len(v) for v in news.values())
-    if total == 0:
-        print("⚠️  수집된 기사가 없습니다. 네트워크 연결을 확인하세요.")
+    if len(failed) * 2 > source_count:
+        # 종료 코드 1이면 GitHub Actions에 실패로 표시된다
+        sys.exit(f"❌ 출처 {source_count}곳 중 {len(failed)}곳 수집에 실패해 브리핑을 보내지 않습니다.")
+    if failed:
+        # GitHub Actions 실행 화면에 경고로 표시된다
+        print(f"::warning::수집 실패 {len(failed)}/{source_count}곳: {', '.join(failed)}")
+
+    if sum(len(v) for v in news.values()) == 0:
+        print("⚠️  최근 기사가 없어 브리핑을 보내지 않습니다.")
         return
 
     print("\n[2/3] AI 분석 및 브리핑 생성 중...")
