@@ -9,6 +9,7 @@ import feedparser
 import anthropic
 import smtplib
 import json
+import os
 import re
 import sys
 import time
@@ -45,6 +46,12 @@ SEARCH_QUERIES = {
         "ENVISION AESC ESS battery",
         "Sungrow energy storage system",
         "Hithium battery ESS",
+    ],
+    "제품 동향": [
+        "ESS battery container launch MWh",
+        "energy storage system new product cell Ah",
+        "BESS product unveil liquid cooling",
+        "ESS 신제품 출시 배터리 컨테이너",
     ],
     "업계 시장 동향": [
         "ESS 에너지저장장치 시장 동향",
@@ -91,6 +98,7 @@ CHINA_SEARCH_QUERIES = {
         "亿纬锂能 储能",
         "中国 储能 出海 项目",
         "中国 储能 市场 动态",
+        "储能 新品 发布 电芯",
     ],
 }
 
@@ -286,56 +294,75 @@ def generate_briefing(news_by_category: dict, config: dict) -> str:
 - 검색은 꼭 필요한 경우에만 사용하고, 무분별하게 여러 번 반복하지 마세요
 
 === 작성 요령 ===
-바쁜 엔지니어가 3분 안에 읽는 브리핑입니다. 수집된 기사를 모두 다루지 말고 핵심만 고르세요.
+경쟁사 동향과 시장 동향이 중심인 상세 브리핑입니다. 중요한 소식은 빠짐없이, 수치와 일정까지 구체적으로 씁니다.
 
-1. 묶기: 같은 사건을 다룬 기사는 매체, 언어, 카테고리가 달라도 하나의 항목으로 합칩니다. 한 사건은 본문 전체에서 한 번만 씁니다. 매체마다 수치가 다르면 두 값과 출처를 함께 적습니다.
-2. 고르기: 아래에 해당하는 소식만 중요한 순서로 본문에 최대 12개 씁니다. 중요한 소식이 적으면 더 적게 씁니다.
-   - 경쟁사의 신제품, 대형 수주, 증설, 해외 진출
-   - 화재·안전 사고, UL/NFPA 등 규격 변경
-   - 수주나 설계에 영향을 주는 정책, 관세, 시장 변화
-3. 빼기: 주가와 투자 의견, 단순 홍보, 행사 안내, 새 사실이 없는 전망이나 해설, ESS와 관련이 약한 기사
+1. 묶기: 같은 사건을 다룬 기사는 매체, 언어, 카테고리가 달라도 하나로 합칩니다. 한 사건의 자세한 내용은 가장 알맞은 섹션 한 곳에만 쓰고, 다른 섹션에서는 한 줄로만 언급합니다. 매체마다 수치가 다르면 두 값과 출처를 함께 적습니다.
+2. 빼기: 주가와 투자 의견, 단순 홍보, 행사 안내, 새 사실이 없는 해설, ESS와 관련이 약한 기사는 뺍니다.
    - 처음 발표된 지 2주가 넘은 소식을 다시 다룬 기사도 제외합니다. 새로 확정되거나 바뀐 내용이 있을 때만 그 부분을 씁니다.
    - 대형 수주와 인증 소식은 web_search로 처음 발표된 날짜를 확인합니다.
-4. 줄이기: 항목마다 1~2문장으로, 무엇이 달라졌는지와 핵심 수치(MW, MWh, 금액, 일정)만 씁니다. 배경 설명은 생략합니다.
-5. 전체 분량은 공백을 포함해 3,000자 이내로 합니다 (링크 주소 제외).
-6. 각 항목 끝에 대표 출처를 링크로 1개, 꼭 필요할 때만 2개 답니다. 위 자료에 있거나 web_search로 확인한 링크만 사용합니다.
-7. 쓸 소식이 없는 섹션은 제목까지 통째로 생략합니다.
+3. 구체적으로: 업체명, 제품명, 용량(MW, MWh), 셀 용량(Ah), 금액, 국가, 일정을 적습니다.
+4. 표기: 공식 발표나 1차 보도로 확인된 내용은 [확인], 전망·추정·미확정 내용은 [추정]을 항목 끝에 붙입니다.
+5. 출처: 각 항목에 매체명과 날짜를 적고, 위 자료에 있거나 web_search로 확인한 링크만 씁니다.
+6. 쓸 소식이 없는 섹션은 제목까지 통째로 생략합니다.
 
 반드시 아래 HTML 구조로 작성해 주세요. CSS 스타일은 포함하지 말고 태그만 사용:
 
+<p>표기: [확인] 공식 발표·1차 보도로 확인 · [추정] 전망·업계 추정·미확정 사항</p>
+
 <h2>📋 이번 주 핵심 요약</h2>
 <ul>
-  <li>가장 중요한 3가지만, 각각 한 문장</li>
+  <li><b>제목</b>: 내용 (5~6개)</li>
 </ul>
 
-<h2>🏭 경쟁사 동향</h2>  (중국 업체 포함, 최대 5개)
+<h2>🏭 경쟁사 동향</h2>  (수주·증설·실적·해외 진출. 업체별로 묶음)
+<h3>업체명</h3><p>...</p>
+
+<h2>🔋 제품 동향</h2>  (경쟁사 신제품·신규 셀/모듈/컨테이너/PCS 공개와 주요 사양: 셀 Ah, 컨테이너 MWh, 냉각 방식, 출시·양산 일정)
 <ul>
-  <li><b>업체명</b>: 내용 (<a href="링크">출처, 날짜</a>)</li>
+  <li><b>업체 · 제품명</b>: 사양과 일정 (출처, 날짜)</li>
 </ul>
 
-<h2>📈 시장 / 정책</h2>  (한국, 미국, 중국 등, 최대 4개)
+<h2>📈 업계 시장 동향</h2>  (설치량, 가격, 수급, 시장 전망)
 <ul>
-  <li><b>주제</b>: 내용 (<a href="링크">출처, 날짜</a>)</li>
+  <li><b>주제</b>: 내용 (출처, 날짜)</li>
 </ul>
 
-<h2>🔬 기술 / 안전 / 인증 규격</h2>  (UL 9540, UL 1973, NFPA 855, LSFT 포함, 최대 3개)
+<h2>🇺🇸 미국 시장 동향</h2>
+<ul><li>...</li></ul>
+
+<h2>🇨🇳 중국 경쟁사 동향</h2>  (중국 업체의 내수·해외 수주와 정책 영향. 경쟁사 동향과 겹치는 사건은 한 줄만)
+<p>...</p>
+
+<h2>🇰🇷 국내 ESS·배터리 동향</h2>
+<ul><li>...</li></ul>
+
+<h2>🔬 기술 트렌드</h2>
+<p>...</p>
+
+<h2>📜 정책 / 규제</h2>
+<ul><li>...</li></ul>
+
+<h2>📋 UL / NFPA / LSFT 인증 규격 동향</h2>
+<ul><li>...</li></ul>
+
+<h2>💡 삼성SDI 시사점</h2>  (4~6개, 본문에 쓴 사실에만 근거)
 <ul>
-  <li><b>주제</b>: 내용 (<a href="링크">출처, 날짜</a>)</li>
+  <li><b>제목</b>: 내용</li>
 </ul>
 
-<h2>💡 삼성SDI 시사점</h2>  (최대 3개, 각 한 문장. 본문에 쓴 사실에만 근거)
+<h2>🔗 주요 기사 링크</h2>
 <ul>
-  <li>...</li>
+  <li><a href="링크">출처 날짜</a> 주제</li>
 </ul>
 
-괄호 안의 개수 제한과 설명은 지침이므로 출력하지 마세요.
+괄호 안의 설명은 지침이므로 출력하지 마세요.
 
 중요: 최종 응답에는 "검색하겠습니다", "리포트를 작성하겠습니다" 같은 진행 상황 설명이나 안내 문구를 절대 포함하지 마세요. 마크다운 코드펜스(```)도 사용하지 마세요. <!DOCTYPE html>, <html>, <head>, <body> 같은 페이지 전체 래퍼 태그도 포함하지 마세요 — 이 콘텐츠는 이미 완성된 이메일 안에 삽입됩니다. 오직 위 구조의 <h2>로 시작하는 본문 HTML 태그만 출력하세요.
 """
 
     message = client.messages.create(
         model="claude-haiku-4-5-20251001",
-        max_tokens=10000,
+        max_tokens=16000,
         tools=[{
             "type": "web_search_20250305",
             "name": "web_search",
@@ -386,8 +413,6 @@ def generate_briefing(news_by_category: dict, config: dict) -> str:
 
     text_length = len(re.sub(r"<[^>]+>", "", briefing_html))
     print(f"  📝 브리핑 분량: {text_length}자")
-    if text_length > 4000:
-        print(f"::warning::브리핑이 목표(3,000자)보다 깁니다: {text_length}자")
 
     return briefing_html
 
@@ -472,6 +497,28 @@ def send_email(briefing_html: str, config: dict):
 # 메인
 # ─────────────────────────────────────────────────────────────
 
+KST = timezone(timedelta(hours=9))
+MAX_WAIT_HOURS = 5
+
+
+def wait_until_send_time():
+    """SEND_NOT_BEFORE_KST(예: 08:00)가 있으면 그 시각까지 기다렸다가 보낸다.
+
+    GitHub 예약 실행은 몇 시간씩 늦게 시작되므로 일찍 시작해 브리핑을 만들어 두고
+    정해진 시각에 보낸다. 이미 그 시각이 지났으면 바로 보낸다.
+    """
+    send_at = os.environ.get("SEND_NOT_BEFORE_KST", "").strip()
+    if not send_at:
+        return
+    hour, minute = (int(x) for x in send_at.split(":"))
+    now = datetime.now(KST)
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    wait = (target - now).total_seconds()
+    if 0 < wait <= MAX_WAIT_HOURS * 3600:
+        print(f"  ⏳ {target.strftime('%H:%M')} KST까지 {wait / 60:.0f}분 기다렸다가 보냅니다.")
+        time.sleep(wait)
+
+
 def main():
     print(f"\n{'='*55}")
     print(f"  ESS 뉴스 브리핑 에이전트 시작")
@@ -496,6 +543,8 @@ def main():
 
     print("\n[2/3] AI 분석 및 브리핑 생성 중...")
     briefing = generate_briefing(news, config)
+
+    wait_until_send_time()
 
     print("\n[3/3] 이메일 발송 중...")
     send_email(briefing, config)

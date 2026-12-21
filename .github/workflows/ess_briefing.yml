@@ -2,23 +2,57 @@ name: ESS 주간 뉴스 브리핑
 
 on:
   schedule:
-    - cron: '0 23 * * 0'  # 매주 일요일 23:00 UTC = 월요일 08:00 KST (주 1회만 발송)
-  workflow_dispatch:
+    # GitHub 예약 실행은 3~8시간씩 늦게 시작되는 일이 잦다.
+    # 월요일 새벽에 여러 번 일찍 시작해 브리핑을 만들어 두고, 08:00 KST에 한 번만 보낸다.
+    # 먼저 보낸 실행이 있으면 나머지는 아무것도 하지 않는다.
+    - cron: '7 19 * * 0'   # 일 19:07 UTC = 월 04:07 KST
+    - cron: '7 20 * * 0'   # 월 05:07 KST
+    - cron: '7 21 * * 0'   # 월 06:07 KST
+    - cron: '7 22 * * 0'   # 월 07:07 KST
+  workflow_dispatch:       # 수동 실행은 기다리지 않고 바로 보낸다
+
+# 한 번에 하나만 실행한다. 대기 중인 실행은 앞 실행이 끝난 뒤 발송 여부를 확인한다.
+concurrency:
+  group: ess-weekly-briefing
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   briefing:
     runs-on: ubuntu-latest
+    timeout-minutes: 340
 
     steps:
+      - name: 이번 주 발송 여부 확인 (예약 실행에서만)
+        id: check
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 최근 20시간 안에 성공한 실행이 있으면 이미 보낸 것으로 본다
+          CUTOFF=$(date -u -d '20 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          SENT=$(gh api "repos/${{ github.repository }}/actions/workflows/ess_briefing.yml/runs?status=success&created=>=${CUTOFF}" --jq '.total_count')
+          echo "최근 20시간 성공 실행: ${SENT}"
+          if [ "${SENT}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.check.outputs.skip != 'true'
         with:
           python-version: '3.12'
 
       - run: pip install -r requirements.txt
+        if: steps.check.outputs.skip != 'true'
 
       - name: config.json 생성
+        if: steps.check.outputs.skip != 'true'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
@@ -45,4 +79,8 @@ jobs:
           open('config.json','w').write(json.dumps(config))
           "
 
-      - run: python ess_briefing.py
+      - name: 브리핑 생성 및 발송
+        if: steps.check.outputs.skip != 'true'
+        env:
+          SEND_NOT_BEFORE_KST: ${{ github.event_name == 'schedule' && '08:00' || '' }}
+        run: python ess_briefing.py
