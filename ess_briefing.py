@@ -20,6 +20,9 @@ from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
 from pathlib import Path
 
+# GitHub 실행기는 UTC라서 datetime.now()가 일요일 날짜로 찍힌다. 날짜 표기는 모두 한국 시간으로.
+KST = timezone(timedelta(hours=9))
+
 
 # ─────────────────────────────────────────────────────────────
 # 설정 로드
@@ -270,8 +273,8 @@ def generate_briefing(news_by_category: dict, config: dict) -> str:
     client = anthropic.Anthropic(api_key=config["anthropic_api_key"])
 
     articles_text = build_article_text(news_by_category)
-    week_start = (datetime.now() - timedelta(days=7)).strftime("%m/%d")
-    week_end = datetime.now().strftime("%m/%d")
+    week_start = (datetime.now(KST) - timedelta(days=7)).strftime("%m/%d")
+    week_end = datetime.now(KST).strftime("%m/%d")
 
     prompt = f"""당신은 삼성SDI ESS시스템개발팀을 위한 업계 인텔리전스 분석가입니다.
 
@@ -422,8 +425,8 @@ def generate_briefing(news_by_category: dict, config: dict) -> str:
 # ─────────────────────────────────────────────────────────────
 
 def build_html_email(briefing_html: str) -> str:
-    today = datetime.now().strftime("%Y년 %m월 %d일")
-    week_num = datetime.now().isocalendar()[1]
+    today = datetime.now(KST).strftime("%Y년 %m월 %d일")
+    week_num = datetime.now(KST).isocalendar()[1]
 
     return f"""<!DOCTYPE html>
 <html lang="ko">
@@ -470,7 +473,7 @@ def build_html_email(briefing_html: str) -> str:
 
 def send_email(briefing_html: str, config: dict):
     email_cfg = config["email"]
-    today = datetime.now().strftime("%Y.%m.%d")
+    today = datetime.now(KST).strftime("%Y.%m.%d")
 
     recipients = email_cfg["recipient"]
     if isinstance(recipients, str):
@@ -497,7 +500,6 @@ def send_email(briefing_html: str, config: dict):
 # 메인
 # ─────────────────────────────────────────────────────────────
 
-KST = timezone(timedelta(hours=9))
 MAX_WAIT_HOURS = 5
 
 
@@ -522,7 +524,7 @@ def wait_until_send_time():
 def main():
     print(f"\n{'='*55}")
     print(f"  ESS 뉴스 브리핑 에이전트 시작")
-    print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')} KST")
     print(f"{'='*55}")
 
     config = load_config()
